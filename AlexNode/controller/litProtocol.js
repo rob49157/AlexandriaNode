@@ -3,13 +3,17 @@
 // Layer 1 (local):  AES-256-GCM encrypts the raw PDF with a random symmetric key.
 // Layer 2 (Lit):    The symmetric key is encrypted by a PKP inside a Lit Chipotle
 //                   TEE via Lit.Actions.Encrypt. Only permitted Lit Actions on this
-//                   PKP can recover the key (decryption is a Phase 5+ / frontend concern).
+//                   PKP can recover the key.
 //
 // This design keeps large PDF payloads out of the TEE (only the 32-byte key travels
 // over the network) and decouples access control from encryption time:
 //   • Old Datil: JSON-based ACCs (isRentalActive) baked into the ciphertext at encrypt.
 //   • Chipotle:  Access gating lives in the *decryption* Lit Action (JS in TEE).
-//                The backend only encrypts — it is never in the decryption path.
+//
+// Decryption (aesDecrypt below) also happens on this server now: the Action
+// wraps the key to the server, which decrypts and watermarks the book for the
+// reader (unlock.controller.js openBook, KEY-BINDING.md R10). The browser never
+// receives the key.
 //
 // Returns { encryptedPdf, iv, authTag, encryptedSymmetricKey, dataToEncryptHash }
 //   • encryptedPdf + iv + authTag  → stored on Arweave (direct L1, controller/arweave.js)
@@ -62,6 +66,26 @@ function aesEncrypt(plaintext, key) {
   const authTag = cipher.getAuthTag(); // 128-bit tag
 
   return { ciphertext: encrypted, iv, authTag };
+}
+
+/**
+ * Decrypt what aesEncrypt produced. The auth tag proves the bytes are exactly
+ * the ones encrypted under this key: a wrong key, a wrong book or a single
+ * altered byte throws instead of returning garbage.
+ *
+ * @param {Buffer} ciphertext
+ * @param {Buffer} key       32 bytes; the caller zeroes it afterwards
+ * @param {Buffer} iv        12 bytes
+ * @param {Buffer} authTag   16 bytes
+ * @returns {Buffer} the plaintext
+ */
+function aesDecrypt(ciphertext, key, iv, authTag) {
+  if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('AES key must be 32 bytes');
+  if (!Buffer.isBuffer(iv) || iv.length !== 12) throw new Error('IV must be 12 bytes');
+  if (!Buffer.isBuffer(authTag) || authTag.length !== 16) throw new Error('auth tag must be 16 bytes');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+  decipher.setAuthTag(authTag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -262,6 +286,7 @@ async function encryptForRental(pdfBuffer, arweaveHash) {
 module.exports = {
   generateSymmetricKey,
   aesEncrypt,
+  aesDecrypt,
   aesEncryptPdf,
   sealKey,
   buildKeyEnvelope,

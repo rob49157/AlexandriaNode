@@ -18,6 +18,7 @@ const {
   isActiveLibrarian,
   ChainError,
 } = require('../services/blockchain.service');
+const { getServerSessionKey } = require('../services/serverSessionKey.service');
 
 function badRequest(res, reason, message) {
   return res.status(400).json({ error: reason, message });
@@ -44,23 +45,32 @@ function badRequest(res, reason, message) {
  *
  * Fails closed: an unreadable chain denies review rather than granting it.
  *
+ * `reviewEndsAt` is when this access ends on time grounds (the window's end, or
+ * the challenge's review deadline), so the Reader can close a review copy then.
+ * resolveChallenge() can end it sooner; the Action refuses the next open.
+ *
  * @param {string} arweaveHash
  * @param {string} address wallet
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ allowed: boolean, reviewEndsAt?: string|null }>}
  */
 async function isLibrarianReviewAllowed(arweaveHash, address) {
   try {
     const librarian = await isActiveLibrarian(address);
-    if (!librarian.active) return false;
+    if (!librarian.active) return { allowed: false };
 
     const stake = await getStakeStatus(arweaveHash);
-    if (!stake.staked || !stake.active || !stake.staker) return false;
-    if (stake.staker.toLowerCase() === address.toLowerCase()) return false;
+    if (!stake.staked || !stake.active || !stake.staker) return { allowed: false };
+    if (stake.staker.toLowerCase() === address.toLowerCase()) return { allowed: false };
 
-    if (stake.challenge) return stake.challenge.resolved === false && stake.challenge.reviewOver === false;
-    return stake.challengePeriodOver === false;
+    if (stake.challenge) {
+      const open = stake.challenge.resolved === false && stake.challenge.reviewOver === false;
+      return open ? { allowed: true, reviewEndsAt: stake.challenge.reviewEndsAt || null } : { allowed: false };
+    }
+    return stake.challengePeriodOver === false
+      ? { allowed: true, reviewEndsAt: stake.challengePeriodEnds || null }
+      : { allowed: false };
   } catch (err) {
-    return false;
+    return { allowed: false };
   }
 }
 
@@ -83,16 +93,17 @@ function notRegisteredMessage(status) {
 /**
  * May this wallet read this book? The same three doors the decryption Lit Action
  * opens — uploader, active rental, librarian review — checked against live chain
- * state. Shared by decrypt-params and the unlock relay; the Action re-checks all
+ * state. Shared by decrypt-params and the open route; the Action re-checks all
  * of it inside the TEE, so this is never the last word.
  *
  * @param {{ arweaveHash: string, uploader: string|null, status: string }} row  the indexed upload
  * @param {string} address
  * @returns {Promise<{ allowed: boolean, grantedVia?: string, unavailable?: boolean, notRegistered?: boolean,
- *   stakeRequired?: boolean, rental: object|null }>}
+ *   stakeRequired?: boolean, rental: object|null, reviewEndsAt?: string|null }>}
  *   unavailable   — the Rent contract is paused, so permission cannot be read
  *   notRegistered — not on-chain yet, so the Action would refuse everyone
  *   stakeRequired — the uploader asked, but has not staked the book
+ *   reviewEndsAt  — librarian review only: when that access ends (ISO)
  * @throws {ChainError} when the chain cannot be read at all
  */
 async function checkReadAccess(row, address) {
@@ -123,8 +134,9 @@ async function checkReadAccess(row, address) {
   // so a librarian who has to read it before challenging, or to review a
   // challenge, cannot buy access even in good faith. Open while the book is
   // challengeable, and for 14 days after a challenge while it is unresolved.
-  if (await isLibrarianReviewAllowed(row.arweaveHash, address)) {
-    return { allowed: true, grantedVia: 'librarian_review', rental };
+  const review = await isLibrarianReviewAllowed(row.arweaveHash, address);
+  if (review.allowed) {
+    return { allowed: true, grantedVia: 'librarian_review', rental, reviewEndsAt: review.reviewEndsAt };
   }
 
   return { allowed: false, rental };
@@ -204,7 +216,10 @@ async function getRentalStatus(req, res, next) {
 }
 
 /**
-
+ * The transaction that created this reader's current rental, for the watermark:
+ * the BookRented event matching the expiry Rent.sol holds now, so it is this
+ * rental's and never an earlier one. Null until the listener has indexed it, and
+ * on any lookup failure: reading never waits for the index.
  *
  * @param {string} arweaveHash
  * @param {string} address     renter, any case
@@ -237,28 +252,34 @@ async function findRentalTxHash(arweaveHash, address, expiryUnix) {
 
 // GET /api/rental/decrypt-params/:arweaveHash/:address
 //
-// Serves the material the frontend needs to attempt decryption: the sealed
-// symmetric key, Lit's integrity hash for it, and the AES-GCM IV + auth tag.
+// Serves what the Reader needs before it asks the reader to sign: the sealed
+// envelope (its hash goes in the message), the hash of this server's session key
+// (the key the message must name, KEY-BINDING.md R10), and the facts the Reader
+// shows and enforces: which door, when a rental expires or a review closes, and
+// this server's clock to count down with.
 //
 // ─── What actually protects the book ─────────────────────────────────────────
 //
 // Not this endpoint. The key is sealed inside a Lit PKP envelope, and it is
 // released only by a Lit Action running in a TEE, which re-checks
 // Rent.isRentalActive() against the arweaveHash sealed *inside* the ciphertext.
-// Everything served here is inert without that release: the ciphertext of a key
-// nobody can open, plus an IV and an auth tag that are already public in the
-// Arweave tags.
+// Everything served here is inert: the ciphertext of a key nobody can open, and a
+// public key hash.
 //
 // ⚠️ The rental check below is therefore defense in depth, and it is only as
 // strong as the address it is handed. `address` is a path parameter with no
 // signature behind it, so anyone can name a wallet that holds a valid rental and
 // be served this payload. That is an accepted PoC tradeoff *only* because the
 // Lit Action is the real gate — it would not be acceptable if this route ever
-// returned a usable key.
+// returned a usable key or the book.
 //
-// The signed step is the next one: POST /api/rental/unlock (unlock.controller.js)
+// The signed step is the next one: POST /api/rental/open (unlock.controller.js)
 // recovers the reader's address from an EIP-4361 signature, and the Lit Action
 // does the same inside the TEE. This route only hands out what that step needs.
+//
+// serverTime: the Reader counts down from it with a clock the computer's time
+// setting cannot move (performance.now), so setting the clock back does not keep
+// an expired book open.
 //
 // ⚠️ Archivists cannot rent their own books — Rent.rentBook() rejects
 // `getUploader(hash) == msg.sender` outright. So the uploader is allowed through
@@ -276,9 +297,6 @@ async function getDecryptParams(req, res, next) {
         uploader: true,
         status: true,
         litEncryptedKeyId: true,
-        litDataToEncryptHash: true,
-        encryptionIv: true,
-        encryptionAuthTag: true,
       },
     });
 
@@ -322,21 +340,33 @@ async function getDecryptParams(req, res, next) {
       ? await findRentalTxHash(row.arweaveHash, params.address, access.rental.expiryUnix)
       : null;
 
+    // Without a key file there is nothing the reader could sign over that the
+    // Action would accept: say so now, before the wallet prompt.
+    const serverKey = getServerSessionKey();
+    if (!serverKey) {
+      return res.status(503).json({
+        error: 'unlock_not_configured',
+        message: 'Opening books is not set up on this server yet (no server session key).',
+      });
+    }
+
     return res.json({
       arweaveHash: row.arweaveHash,
       status: row.status,
       grantedVia: access.grantedVia,
-      expiry: access.rental ? access.rental.expiry : null,
+      // Only a rental has an expiry: an uploader's access never ends.
+      expiry: access.grantedVia === 'rental' && access.rental ? access.rental.expiry : null,
       rentalTxHash,
-      // The sealed envelope { v, k, arweaveHash } and Lit's integrity hash for
-      // it. Handed to the Lit Action, never opened here — the backend is not in
-      // the decryption path and holds nothing that could open it.
+      // Librarian review only: when the window or the challenge review closes.
+      reviewEndsAt: access.grantedVia === 'librarian_review' ? access.reviewEndsAt || null : null,
+      serverTime: new Date().toISOString(),
+      // The sealed envelope { v, k, arweaveHash }. Its hash goes in the signed
+      // message; only the Lit Action can open it.
       litEncryptedKeyId: row.litEncryptedKeyId,
-      litDataToEncryptHash: row.litDataToEncryptHash,
-      // AES-256-GCM parameters for the PDF itself, once the Action releases the
-      // symmetric key. Both are also on the Arweave tags.
-      encryptionIv: row.encryptionIv,
-      encryptionAuthTag: row.encryptionAuthTag,
+      // The key the message must name: this server's (serverSessionKey.service.js),
+      // pinned in the Action. The book key is wrapped to it, so it comes back
+      // here, never to a browser.
+      sessionKeyHash: serverKey.publicKeyHash,
     });
   } catch (err) {
     return handleChainError(err, res, next);
@@ -450,6 +480,7 @@ module.exports = {
   getBookRentalInfo,
   getRenterRentals,
   checkReadAccess,
+  findRentalTxHash,
   notRegisteredMessage,
   NOT_REGISTERED_STATUSES,
   STAKE_REQUIRED_MESSAGE,

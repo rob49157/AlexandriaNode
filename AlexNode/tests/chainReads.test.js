@@ -30,6 +30,17 @@ process.env.CHAIN_LOG_CHUNK = '1000';
 const path = require('path');
 const { ethers } = require('ethers');
 
+// A throwaway server session key: decrypt-params names its hash. Never the real
+// key file, which .env may point to.
+{
+  const fs = require('fs');
+  const os = require('os');
+  const crypto = require('crypto');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'alexandria-chainreads-')), 'server-session-key.pem');
+  fs.writeFileSync(file, crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
+  process.env.SERVER_SESSION_KEY_FILE = file;
+}
+
 let passed = 0;
 let failed = 0;
 
@@ -96,6 +107,7 @@ const chain = {
   uploaderHashes: new Map(), // address → [arweaveHash]
   stakes: new Map(),
   challenges: new Map(),
+  librarians: new Map(), // address (lower case) → { active, amount, timestamp }
   rentals: new Map(), // `${hash}:${addr}` → expiry seconds
   blacklisted: new Set(),
   bookPrices: new Map(),
@@ -196,6 +208,13 @@ const fakeContracts = {
     },
     async CHALLENGE_PERIOD() {
       return BigInt(14 * 24 * 60 * 60);
+    },
+    async librarians(address) {
+      maybeFail('stake.librarians');
+      const l = chain.librarians.get(address.toLowerCase());
+      return l
+        ? { active: l.active, amount: BigInt(l.amount), timestamp: BigInt(l.timestamp) }
+        : { active: false, amount: 0n, timestamp: 0n };
     },
   },
   rent: {
@@ -383,6 +402,7 @@ stub('../config/db', {
 const listener = require('../services/eventListener.service');
 const chainService = require('../services/blockchain.service');
 const { getRentalStatus, getDecryptParams, getBookRentalInfo } = require('../controller/rental.controller');
+const { getServerSessionKey, resetServerSessionKeyForTests } = require('../services/serverSessionKey.service');
 const { getStakeStatusForHash } = require('../controller/stake.controller');
 const { getChainStatus } = require('../controller/chain.controller');
 const { isValidWalletAddress } = require('../middleware/auth.middleware');
@@ -903,11 +923,37 @@ async function testControllers() {
 
   r = await call(getDecryptParams, { arweaveHash: HASH_A, address: READER });
   assert(r.res.statusCode === 200 && r.res.body.grantedVia === 'rental', 'an active rental unlocks the payload');
+  // What the reader signs over: the sealed envelope and THIS server's session
+  // key, so the Lit Action wraps the book key to the server (KEY-BINDING.md R10).
+  // The browser no longer decrypts, so the AES parameters are not served.
   assert(
     r.res.body.litEncryptedKeyId === 'SEALED_KEY_CIPHERTEXT' &&
-      r.res.body.encryptionIv === 'aXYtYmFzZTY0' &&
-      r.res.body.encryptionAuthTag === 'dGFnLWJhc2U2NA',
-    'the payload carries the sealed key plus both AES-GCM parameters'
+      r.res.body.sessionKeyHash === getServerSessionKey().publicKeyHash &&
+      /^[0-9a-f]{64}$/.test(r.res.body.sessionKeyHash) &&
+      r.res.body.encryptionIv === undefined &&
+      r.res.body.encryptionAuthTag === undefined &&
+      r.res.body.litDataToEncryptHash === undefined,
+    "the payload carries the sealed key and the server's session key hash, and no AES parameters"
+  );
+  {
+    // No key file: nothing the reader could sign over would be accepted, so
+    // decrypt-params says so before the wallet prompt.
+    const realKeyFile = process.env.SERVER_SESSION_KEY_FILE;
+    process.env.SERVER_SESSION_KEY_FILE = `${realKeyFile}.missing`;
+    resetServerSessionKeyForTests();
+    const noKey = await call(getDecryptParams, { arweaveHash: HASH_A, address: READER });
+    process.env.SERVER_SESSION_KEY_FILE = realKeyFile;
+    resetServerSessionKeyForTests();
+    assert(
+      noKey.res.statusCode === 503 && noKey.res.body.error === 'unlock_not_configured' && noKey.res.body.litEncryptedKeyId === undefined,
+      'without a server session key, decrypt params answers 503 unlock_not_configured'
+    );
+  }
+  assert(
+    Math.abs(Date.parse(r.res.body.serverTime) - Date.now()) < 5000 &&
+      r.res.body.expiry === new Date(chain.rentals.get(`${HASH_A}:${READER.toLowerCase()}`) * 1000).toISOString() &&
+      r.res.body.reviewEndsAt === null,
+    "a rental's payload carries the server's clock and the rental's expiry, and no review deadline"
   );
 
   // The rental transaction the Reader prints in its watermark: the BookRented
@@ -977,7 +1023,36 @@ async function testControllers() {
     r.res.statusCode === 200 && r.res.body.grantedVia === 'uploader',
     'the uploader still opens their book after unstaking'
   );
+  assert(
+    r.res.body.expiry === null && r.res.body.reviewEndsAt === null,
+    "an uploader's access has neither an expiry nor a review deadline"
+  );
   chain.stakes.delete(HASH_A);
+
+  // A librarian's review copy: the Reader closes it when the review closes, so
+  // decrypt-params says when. Unchallenged: the end of the stake's 14-day
+  // window. Challenged: 14 days from the challenge.
+  {
+    const nowSec = Math.floor(Date.now() / 1000);
+    chain.librarians.set(LIBRARIAN.toLowerCase(), { active: true, amount: (50n * 10n ** 18n).toString(), timestamp: nowSec - 86_400 });
+    chain.stakes.set(HASH_A, { staker: ARCHIVIST, amount: (100n * 10n ** 18n).toString(), timestamp: nowSec - 3 * 86_400, active: true });
+    r = await call(getDecryptParams, { arweaveHash: HASH_A, address: LIBRARIAN });
+    assert(
+      r.res.statusCode === 200 && r.res.body.grantedVia === 'librarian_review' && r.res.body.expiry === null &&
+        r.res.body.reviewEndsAt === new Date((nowSec - 3 * 86_400 + 14 * 86_400) * 1000).toISOString(),
+      "an unchallenged book's review copy closes when the stake's 14-day window does"
+    );
+    chain.challenges.set(HASH_A, { challenger: READER, timestamp: nowSec - 86_400, resolved: false, reason: 'test' });
+    r = await call(getDecryptParams, { arweaveHash: HASH_A, address: LIBRARIAN });
+    assert(
+      r.res.statusCode === 200 && r.res.body.grantedVia === 'librarian_review' &&
+        r.res.body.reviewEndsAt === new Date((nowSec - 86_400 + 14 * 86_400) * 1000).toISOString(),
+      "a challenged book's review copy closes 14 days after the challenge"
+    );
+    chain.challenges.delete(HASH_A);
+    chain.stakes.delete(HASH_A);
+    chain.librarians.clear();
+  }
 
   // The decryption Action reads the uploader from the chain, so before
   // registerUpload() it refuses even the archivist. Say so here, before the

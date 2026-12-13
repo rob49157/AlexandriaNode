@@ -24,3 +24,9 @@ sandbox/
 .arweave-spike/
 .arweave-spool/
 .arweave-peers.json
+
+# Encrypted books cached for opening (services/ciphertextCache.service.js)
+.ciphertext-cache/
+
+# The server session key the decryption Lit Action pins (scripts/server-session-key.js)
+.server-session-key*

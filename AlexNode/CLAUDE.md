@@ -26,9 +26,9 @@ This service handles:
 - **Arweave Storage:** Sign and post encrypted PDFs to Arweave L1 nodes; a background worker confirms them, copies them to 2 independent nodes and verifies both (`services/storage.service.js`)
 - **Postgres Indexing:** Maintain searchable off-chain index of all uploads (title, author, category, arweaveHash, status)
 - **Event Listening:** Monitor on-chain events (uploads, rentals, challenges) and sync to Postgres (read-only, no writes)
-- **Unlock Relay:** Check a reader's signed unlock request and forward it to the decryption Lit Action (`POST /api/rental/unlock/:arweaveHash`). The answer is the book key wrapped to the reader's browser, which the backend cannot open (KEY-BINDING.md R3/R4)
+- **Opening books:** Check a reader's signed request, have the decryption Lit Action check the chain and release the book key **to this server**, then decrypt the book, watermark every page with the reader's wallet, and send that PDF (`POST /api/rental/open/:arweaveHash`, KEY-BINDING.md R10). No browser ever receives the key. V2 moves this into an attested enclave (PAGE-RENDERING-PLAN.md)
 
-**Critical:** The backend NEVER stores unencrypted PDFs or raw symmetric keys long-term. It generates keys, encrypts, delegates to Lit/Arweave, then discards sensitive material.
+**Critical:** The backend NEVER stores unencrypted PDFs or raw symmetric keys. It generates keys, encrypts, delegates to Lit/Arweave, then discards sensitive material. When it opens a book for a reader, the key and the plaintext exist in memory for that one request only and are zeroed after; the only thing cached on disk is the public ciphertext.
 
 ## Upload Flow (Backend + Frontend Handoff)
 
@@ -225,9 +225,9 @@ The backend uses **two-layer envelope encryption** via the Lit Chipotle v3 REST 
 Access control is enforced at **decryption time** by Lit Actions — immutable JavaScript pinned to IPFS that runs inside the TEE. The decryption Lit Action lives in the frontend (`AlexandriaFrontEnd/Alexandria-Front-end/src/services/litAction.js`). It:
 1. Recovers the reader's wallet from an EIP-4361 message they signed (never from a parameter).
 2. Unseals the envelope and gates on the `arweaveHash` read from inside it: rental, uploader, or librarian review, with two RPC providers required to agree.
-3. Releases the key only **wrapped to a per-read RSA key the reader's browser holds**.
+3. Releases the key only **wrapped to the RSA key named in the signed message, and only if that key's hash is pinned in the Action** (`SERVER_SESSION_KEY_HASHES`). That is this server's session key (`services/serverSessionKey.service.js`, read from `SERVER_SESSION_KEY_FILE`, made once with `node scripts/server-session-key.js --new`), never a browser's.
 
-The backend relays that request (`POST /api/rental/unlock/:arweaveHash`) so the Lit key stays off the browser and calls can be rate-limited. It only ever sees the wrapped key, so it can never read a book. See **KEY-BINDING.md**, R3–R5.
+The backend sends that request to Lit (`POST /api/rental/open/:arweaveHash`) so the Lit key stays off the browser and calls can be rate-limited. It unwraps the key, decrypts the book, watermarks it (`services/watermark.service.js`) and answers with the PDF. ⚠️ So the backend does see each book's key while opening it: the accepted V1 trade-off, which closes the hole where a reader's own client got the key (KEY-BINDING.md R10). Older Action CIDs wrap to any key and must be removed from the decrypt group (frontend `npm run lit:lockdown`; order in the frontend's V1-CUTOVER-PLAN.md). See **KEY-BINDING.md**, R3–R5 and R10.
 
 The old JSON-based `accessControlConditions` are deprecated (Datil network shut down Feb 2026).
 
@@ -317,6 +317,7 @@ AlexNode/
 │
 ├── scripts/
 │   ├── sync-abis.js            # Regenerate abis/ from the AlexandriaSmartContract deployment
+│   ├── server-session-key.js   # Make/show the server session key file; prints the hash the Action pins
 │   ├── arweave-wallet-setup.js # Storage wallet: generate | status (address check, balance, prices)
 │   ├── smoke-test.js           # Live end-to-end test on Arweave mainnet (+ --full: HTTP → Base Sepolia)
 │   ├── verify-upload.js        # Cross-check one book across Arweave, chain, Postgres, listener
@@ -332,7 +333,7 @@ AlexNode/
 ├── routes/
 │   ├── upload.routes.js        # POST /upload, GET /upload/:hash
 │   ├── search.routes.js        # GET /search?q=...
-│   ├── rental.routes.js        # GET /rental/status, /rental/book, /rental/decrypt-params; POST /rental/unlock/:hash
+│   ├── rental.routes.js        # GET /rental/status, /rental/book, /rental/decrypt-params; POST /rental/open/:hash
 │   ├── stake.routes.js         # GET /stake/status/:hash
 │   ├── chain.routes.js         # GET /chain/status (event listener health)
 │   └── storage.routes.js       # GET /storage/status, /storage/:hash, /storage/:hash/data
@@ -341,12 +342,13 @@ AlexNode/
 │   ├── upload.controller.js    # Upload orchestration + public read projection
 │   ├── search.controller.js    # Postgres search queries
 │   ├── rental.controller.js    # Rental status + rental-gated decrypt params + shared checkReadAccess
-│   ├── unlock.controller.js    # Unlock relay: pre-check, rate limit, CID pin, forward, wrapped key only
+│   ├── unlock.controller.js    # Open a book: pre-check, once per message, limits, CID pin, Lit → key to
+│   │                           #   this server → decrypt → watermark → PDF (KEY-BINDING.md R10)
 │   ├── stake.controller.js     # Stake status queries
 │   ├── chain.controller.js     # Listener health
 │   ├── arweave.js              # Arweave L1: sign, post header, push chunks, verify, proof-checked reads
 │   ├── storage.controller.js   # Storage worker health, per-book progress, ciphertext download
-│   └── litProtocol.js          # AES-256-GCM + Lit PKP key sealing
+│   └── litProtocol.js          # AES-256-GCM (encrypt at upload, decrypt at open) + Lit PKP key sealing
 │
 ├── services/
 │   ├── blockchain.service.js   # Read-only contract queries + revert translation
@@ -360,7 +362,11 @@ AlexNode/
 │   ├── uploadAuth.service.js   # The archivist's signature over the exact PDF (POST /upload)
 │   ├── uploadQuota.service.js  # Upload limits: waiting-for-stake, per-24h, shared storage budget
 │   ├── unlockAuth.service.js   # EIP-4361 unlock message: strict parse + everything the Action checks but the chain
-│   ├── unlockRateLimit.service.js # Per-wallet, hourly + daily limits, and the Lit credit reserve
+│   ├── unlockRateLimit.service.js # Per-wallet, hourly + daily limits, the Lit credit reserve, open slots
+│   ├── unlockReplay.service.js # Each signed message opens a book once (in memory, until it expires)
+│   ├── serverSessionKey.service.js # This server's RSA key (file) the Action pins and wraps book keys to
+│   ├── ciphertextCache.service.js # Encrypted books cached on disk (LRU), shared downloads
+│   ├── watermark.service.js    # Stamps every page with the reader's wallet (moved from the frontend)
 │   └── simhash.service.js      # 64-bit SimHash fingerprinting
 │
 ├── prisma/
@@ -381,7 +387,8 @@ AlexNode/
     ├── securityAndDedup.test.js # Layer 2 + Layer 3
     ├── readPaths.test.js       # GET /upload/:hash + /search
     ├── chainReads.test.js      # On-chain reads + event listener
-    ├── unlockRelay.test.js     # Unlock relay: refusals before spend, rate limits, wrapped-key-only answers
+    ├── unlockRelay.test.js     # Open route: refusals before spend, limits, replays, the PDF and its watermark
+    ├── watermark.test.js       # Footer fields and layout at every page size
     ├── encryption.manual.js    # Hits the live Lit API — run manually
     └── keyBinding.demo.js      # Runnable exploit demo for KEY-BINDING.md
 ```
@@ -430,16 +437,22 @@ LIT_API_KEY=                        # upload key — seals keys in group 1. Neve
 LIT_PKP_ID=                         # PKP wallet ID minted via dashboard or API
 LIT_API_URL=https://api.chipotle.litprotocol.com/core/v1
 
-# Reader unlocks (POST /api/rental/unlock/:arweaveHash) — both blank = the route answers 503
+# Opening books (POST /api/rental/open/:arweaveHash) — both blank = the route answers 503
 LIT_READER_API_KEY=                 # executes in the decrypt group ONLY; no manage rights
 LIT_DECRYPT_ACTION_CID=             # registered decrypt Action CID; any other code is refused
 UNLOCK_ALLOWED_DOMAINS=localhost:5173   # must match UNLOCK_ALLOWED_DOMAINS in the Action
-UNLOCK_RATE_PER_WALLET=3            # per wallet per UNLOCK_RATE_WINDOW_MINUTES (~1 cent each);
-                                    # well below the hourly ceiling, since any uploader has access
+UNLOCK_RATE_PER_WALLET=6            # per wallet per UNLOCK_RATE_WINDOW_MINUTES (~1 cent each, every
+                                    # open, re-opens too); well below the hourly ceiling
 UNLOCK_RATE_WINDOW_MINUTES=10
-UNLOCK_RATE_GLOBAL_PER_HOUR=60
-UNLOCK_RATE_GLOBAL_PER_DAY=300      # ~$3/day, the most reads can spend unattended
-UNLOCK_MIN_CREDIT_CENTS=100         # below this Lit credit, unlocks stop (and warn) so uploads can seal
+UNLOCK_RATE_GLOBAL_PER_HOUR=120
+UNLOCK_RATE_GLOBAL_PER_DAY=600      # ~$6/day, the most reads can spend unattended
+UNLOCK_MIN_CREDIT_CENTS=100         # below this Lit credit, opens stop (and warn) so uploads can seal
+OPEN_MAX_CONCURRENT=2               # books decrypted + watermarked at once (~170 MiB per 115 MiB book)
+OPEN_MAX_QUEUE=8                    # opens waiting for a slot; beyond that 503 server_busy
+CIPHERTEXT_CACHE_DIR=.ciphertext-cache   # public ciphertext cached on disk (gitignored)
+CIPHERTEXT_CACHE_MAX_MB=2048        # LRU size limit; 0 = no disk cache
+SERVER_SESSION_KEY_FILE=.server-session-key.pem   # the key the Action pins (gitignored secret;
+                                    # node scripts/server-session-key.js --new). Missing = opening off
 
 # Upload limits (services/uploadQuota.service.js) — Alexandria pays storage up front
 UPLOAD_MAX_AWAITING_STAKE=3         # per wallet: uploads stored/being stored with no stake yet
@@ -533,19 +546,29 @@ GET /api/rental/book/:arweaveHash
   - Returns: { registered, onChainStatus, uploader, rentable, pricePerDay, delisted }
 
 GET /api/rental/decrypt-params/:arweaveHash/:address
-  - Rental-gated. Returns: { litEncryptedKeyId, litDataToEncryptHash,
-    encryptionIv, encryptionAuthTag, grantedVia: "rental"|"uploader"|"librarian_review",
-    expiry, rentalTxHash }
-  - rentalTxHash: the BookRented transaction of the current rental, for the
-    Reader's watermark. Looked up in the indexed events, matched on the expiry
-    Rent.sol holds now (rentBook() allows one active rental per book and renter),
-    so it is never an earlier rental's. null for the other doors, until the
-    listener has indexed the rental, or if the lookup fails: never blocks reading.
+  - Rental-gated. Returns: { litEncryptedKeyId, sessionKeyHash,
+    grantedVia: "rental"|"uploader"|"librarian_review", expiry, reviewEndsAt,
+    serverTime, rentalTxHash }
+  - sessionKeyHash: sha256 of this server's session key (spki). The reader's
+    signed message must name it, and the Lit Action pins it, so the book key is
+    released to the server, never to a browser (KEY-BINDING.md R10). 503
+    unlock_not_configured while there is no key file.
+  - expiry (rental only) and reviewEndsAt (librarian review only: the end of the
+    stake's 14-day window, or 14 days after the challenge): when the Reader
+    closes the copy. serverTime: this server's clock, so the Reader counts down
+    with performance.now() and setting the computer's clock back does not help.
+  - No AES parameters any more: the browser does not decrypt.
+  - rentalTxHash: the BookRented transaction of the current rental. Looked up in
+    the indexed events, matched on the expiry Rent.sol holds now (rentBook()
+    allows one active rental per book and renter), so it is never an earlier
+    rental's. null for the other doors, until the listener has indexed the
+    rental, or if the lookup fails: never blocks reading. The open route prints
+    it in the watermark.
   - ⚠️ NOT the security boundary. `address` is unauthenticated, so anyone can name
     a wallet holding a valid rental. Acceptable only because everything served is
     inert: the key is sealed in a Lit PKP envelope released solely by the Lit
-    Action in the TEE, and the IV + auth tag are already public in the Arweave
-    tags. This check is defense in depth. The signed step is the next route.
+    Action in the TEE, and sessionKeyHash is a public key's hash. This check is
+    defense in depth. The signed step is the next route.
   - ⚠️ The uploader is allowed through without a rental, because Rent.rentBook()
     forbids archivists from renting their own books. The decryption Lit Action
     has the same carve-out. Both require the uploader to have STAKED the book
@@ -556,28 +579,50 @@ GET /api/rental/decrypt-params/:arweaveHash/:address
     storage_failed: the Action reads the uploader from the chain, so it refuses
     everyone until registerUpload() has run.
 
-POST /api/rental/unlock/:arweaveHash
-  - Body: { code, authMessage, authSignature, sessionPublicKey }
+POST /api/rental/open/:arweaveHash          (replaced POST /rental/unlock, 2026-11-29)
+  - Body: { code, authMessage, authSignature }. A sessionPublicKey is ignored.
     authMessage is EIP-4361, signed by the reader. It names their wallet,
-    sha256(sealed key), sha256(session public key), the allowed domain, chain
-    84532, and a window of at most 10 minutes.
+    sha256(sealed key), sha256(THIS SERVER's session key, from decrypt-params),
+    the allowed domain, chain 84532, a fresh nonce, and a window of at most 10
+    minutes.
   - Refused here, before any Lit credit is spent:
       - anything the Action would refuse (format, domain, chain, wrong book,
-        swapped or weak session key, bad or borrowed signature, expired)
+        bad or borrowed signature, expired)
+      - a message naming any key but the server's current one (400
+        auth_session_key): no key is ever wrapped to a browser
+      - a message already used (409 nonce_used): each signed message opens the
+        book once, so a copied request cannot download the reader's copy again.
+        Checked before the rate limit, so replays never spend the reader's share
+      - a message issued before this server started (401 auth_stale): the list
+        of used messages starts empty at boot
       - no access (403)
-      - book not registered on-chain yet (409 not_registered)
+      - book not registered on-chain yet (409 not_registered), or not stored on
+        Arweave (409 not_stored)
       - Rent paused (503)
       - code whose CID ≠ LIT_DECRYPT_ACTION_CID (400 action_not_permitted)
-      - rate limits (429 + Retry-After): per proven wallet (3 per 10 min), and
-        60 per hour + 300 per day across all wallets
+      - rate limits (429 + Retry-After): per proven wallet (6 per 10 min), and
+        120 per hour + 600 per day across all wallets
       - Lit credit below UNLOCK_MIN_CREDIT_CENTS (503 unlock_budget_low, logged
         as a warning), so reads never spend the credit uploads need
+      - every open slot taken and the queue full (503 server_busy)
   - Forwards to Lit with LIT_READER_API_KEY and X-Privacy-Mode. The sealed key
     always comes from Postgres, never from the request.
-  - Returns: { wrappedKey, grantedVia }, the AES key RSA-OAEP-wrapped to the
-    session key. A response carrying a plain key is refused (502), never relayed.
-    Request and response bodies are never logged.
-  - 503 unlock_not_configured until LIT_READER_API_KEY + LIT_DECRYPT_ACTION_CID are set.
+  - Then: unwrap the key (server session key), read the ciphertext (disk cache,
+    else Arweave), AES-GCM decrypt (a cached file that fails its tag is fetched
+    again), zero the key, watermark every page with the signing wallet (the
+    Action's grantedVia picks the wording), zero the plaintext.
+  - Returns: 200 application/pdf, Cache-Control: no-store, X-Granted-Via (exposed
+    to the browser by CORS). Never an unwatermarked book: 500 watermark_failed.
+    Other failures: 502 decrypt_failed / unwrap_failed / lit_unavailable,
+    503 arweave_unavailable. An Action answer carrying a plain key is refused
+    (502). Request bodies, keys and books are never logged.
+  - 503 unlock_not_configured until LIT_READER_API_KEY + LIT_DECRYPT_ACTION_CID
+    are set and the server session key file exists.
+  - 502 session_key_not_allowed: the Action the group permits does not pin this
+    server's key (a new key file, or LIT_DECRYPT_ACTION_CID still an old CID). Logged.
+  - ⚠️ This server sees each book's key while opening it (the V1 trade-off,
+    KEY-BINDING.md R10). The Lit Action pins this server's key; older CIDs that
+    wrap to any key must be out of the decrypt group (frontend npm run lit:lockdown).
 ```
 
 ### Stake Status
@@ -805,11 +850,20 @@ await postHeader(prepared.header);                       // paid once mined
   only). Neither can move $ALEX or stake. Do not merge them into one wallet, and
   never give either contract ownership.
 - Two Lit usage keys, also separate: `LIT_API_KEY` seals at upload (group 1) and
-  `LIT_READER_API_KEY` relays unlocks (decrypt group only). Neither may be the
-  account key, and neither ever reaches the frontend bundle. The backend can
-  never unseal a book: the reader key runs only the reviewed decrypt Action,
-  which answers with a key wrapped to the reader's browser. (⚠️ Until step D of
-  KEY-BINDING.md removes `Any` from group 1, the upload key can still unseal.)
+  `LIT_READER_API_KEY` opens books (decrypt group only). Neither may be the
+  account key, and neither ever reaches the frontend bundle. The reader key runs
+  only the reviewed decrypt Action, which answers with a key wrapped to this
+  server's session key: since 2026-11-29 the server decrypts and watermarks
+  each book it opens, and no browser receives a key (KEY-BINDING.md R10). The
+  Action pins this server's key, so the reader key alone cannot get a book key
+  wrapped elsewhere, once the older, unpinned CIDs are out of the decrypt group.
+  (⚠️ Until step D of KEY-BINDING.md removes `Any`, the upload key can still
+  unseal. Both are done by the frontend's `npm run lit:lockdown`.)
+- The server session key file (`SERVER_SESSION_KEY_FILE`) is a secret like the
+  Arweave wallet: gitignored, never committed, never printed. A new key means a
+  new hash in the Action, so a new CID (steps in `scripts/server-session-key.js`).
+- Opening a book holds its key and plaintext in memory for that one request, then
+  zeroes them. Only the public ciphertext is cached on disk (`CIPHERTEXT_CACHE_DIR`).
 - The spool (`ARWEAVE_SPOOL_DIR`) holds AES-GCM ciphertext only, deleted once the book is verified stored
 - Uploads are signed by the archivist's wallet over the exact PDF (EIP-4361, services/uploadAuth.service.js), so per-wallet upload limits apply to a proven wallet. On-chain staking remains the proof of ownership that matters for the library.
 - File uploads validated for size, type, and content before processing
@@ -906,9 +960,10 @@ eventless block on every restart.
   resolution, and blacklisting are all either user-signed or `onlyOwner`.
 - Store unencrypted PDFs or symmetric keys
 - Handle staking, registration, or rental payments (all done by frontend/user wallet)
-- Make access control decisions. Lit Protocol reads Rent.sol directly. The unlock
-  relay pre-checks the same rules only to avoid spending credits on doomed requests.
-- Hold a usable book key. The unlock relay only ever sees keys wrapped to a reader's browser
+- Make access control decisions. Lit Protocol reads Rent.sol directly. The open
+  route pre-checks the same rules only to avoid spending credits on doomed requests.
+- Keep a book key. It holds one in memory only while opening that book for a reader
+  the Lit Action let in (KEY-BINDING.md R10), and never sends one to a browser
 - Run NLP/ML content analysis itself (delegates to separate Python FastAPI service for OCR and content quality)
 - Manage user wallets or private keys (users sign all transactions in their browser)
 
@@ -923,7 +978,7 @@ The current architecture is **intentionally centralized for the PoC**. The backe
 
 ### What's Already Decentralized (PoC)
 - **Storage:** Arweave is permanent and permissionless — once uploaded, no one can delete or censor content
-- **Access control:** Lit Protocol reads on-chain state directly. The backend relays unlock requests but cannot read the keys they return
+- **Access control:** Lit Protocol reads on-chain state directly and decides who may read. ⚠️ Since 2026-11-29 the backend receives the book key for each open and decrypts on the reader's behalf, so it could read any book (KEY-BINDING.md R10). V2 moves that work into an attested enclave
 - **Payments & staking:** All on-chain, user-signed from their own wallets, no intermediary
 - **Rentals:** Frontend talks directly to smart contracts
 

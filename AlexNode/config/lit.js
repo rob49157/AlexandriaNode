@@ -6,10 +6,15 @@
 //
 // Two keys, never merged (KEY-BINDING.md, steps C/D and R4):
 //   LIT_API_KEY         seals keys at upload (Lit.Actions.Encrypt, group 1)
-//   LIT_READER_API_KEY  relays reader unlocks (POST /api/rental/unlock). It can run
-//                       only the reviewed decryption Action, in the decrypt group,
-//                       and the Action answers with a key wrapped to the reader's
-//                       browser — so the backend never holds a usable book key.
+//   LIT_READER_API_KEY  opens books for readers (POST /api/rental/open). It can run
+//                       only the reviewed decryption Action, in the decrypt group.
+//                       The Action wraps the book key to THIS SERVER's session key
+//                       (services/serverSessionKey.service.js), which decrypts and
+//                       watermarks the book: no browser receives the key, but this
+//                       server sees it while opening (KEY-BINDING.md R10). The
+//                       Action pins that key's hash, so this Lit key alone cannot
+//                       get a book key wrapped to anyone else, once the older,
+//                       unpinned CIDs are out of the decrypt group (lit:lockdown).
 
 const LIT_API_URL = process.env.LIT_API_URL || 'https://api.chipotle.litprotocol.com/core/v1';
 const LIT_API_KEY = process.env.LIT_API_KEY || '';

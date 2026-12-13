@@ -6,7 +6,7 @@ const {
   getBookRentalInfo,
   getRenterRentals,
 } = require('../controller/rental.controller');
-const { unlockKey } = require('../controller/unlock.controller');
+const { openBook } = require('../controller/unlock.controller');
 
 const router = express.Router();
 
@@ -24,17 +24,22 @@ router.get('/rental/book/:arweaveHash', getBookRentalInfo);
 router.get('/rental/renter/:address', getRenterRentals);
 
 // GET /api/rental/decrypt-params/:arweaveHash/:address
-// Rental-gated. Serves the sealed key envelope + AES-GCM parameters.
+// Rental-gated. Serves what the reader signs over (the sealed envelope, this
+// server's session key hash) and the expiry or review deadline the Reader enforces.
 //
 // The gate here is defense in depth, not the security boundary — `address` is
 // unauthenticated, and the real check happens inside the Lit Action against the
 // arweaveHash sealed in the ciphertext. See the comment on getDecryptParams.
 router.get('/rental/decrypt-params/:arweaveHash/:address', getDecryptParams);
 
-// POST /api/rental/unlock/:arweaveHash
-// Relays a reader's signed (EIP-4361) unlock request to the decryption Lit Action.
-// Answers with the book key wrapped to the reader's session key — never a usable
-// key. See controller/unlock.controller.js and KEY-BINDING.md R3/R4.
-router.post('/rental/unlock/:arweaveHash', unlockKey);
+// POST /api/rental/open/:arweaveHash
+// A reader's signed (EIP-4361) request to read a book. The Lit Action checks the
+// chain and releases the book key to this server, which answers with the PDF
+// watermarked for that reader. No key ever reaches the browser. Each signed
+// message works once. See controller/unlock.controller.js and KEY-BINDING.md R10.
+//
+// POST /api/rental/unlock, which returned the key wrapped to a browser key, was
+// removed on 2026-11-29: a reader's own client could name a key it can read.
+router.post('/rental/open/:arweaveHash', openBook);
 
 module.exports = router;

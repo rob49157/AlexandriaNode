@@ -18,6 +18,7 @@
     "test:challenge-review": "node tests/challengeReview.test.js",
     "test:archivist": "node tests/archivistUploads.test.js",
     "test:rentals": "node tests/renterRentals.test.js",
+    "test:watermark": "node tests/watermark.test.js",
     "benchmark:pdf": "node scripts/benchmark-pdf.js",
     "prisma:migrate": "prisma migrate dev"
   },
@@ -32,6 +33,7 @@
     "file-type": "^21.3.4",
     "helmet": "^8.3.0",
     "multer": "^2.2.0",
+    "pdf-lib": "^1.17.1",
     "pdf-parse": "^2.4.5",
     "sanitize-html": "^2.17.5"
   },

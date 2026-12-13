@@ -6,7 +6,8 @@
 const prisma = require('../config/db');
 const cfg = require('../config/arweave');
 const storage = require('../services/storage.service');
-const { isValidArweaveHash, fetchEncrypted } = require('./arweave');
+const { isValidArweaveHash } = require('./arweave');
+const { defaultCiphertextCache } = require('../services/ciphertextCache.service');
 
 const STORAGE_STATUSES = ['pending_confirmation', 'storage_failed'];
 
@@ -112,13 +113,14 @@ async function getUploadStorage(req, res, next) {
   }
 }
 
-// Concurrent readers of the same book share one fetch rather than each pulling
-// up to 150 MiB from the network.
-const inflightReads = new Map();
-
 // GET /api/storage/:arweaveHash/data
 // The encrypted book, read from raw Arweave nodes with every chunk proof-checked
-// against the signed header (controller/arweave.js fetchEncrypted).
+// against the signed header (controller/arweave.js fetchEncrypted), through the
+// same on-disk cache the open route uses (services/ciphertextCache.service.js):
+// concurrent readers share one download, and a cached book is not fetched again.
+//
+// The Reader no longer uses this: the server opens books itself
+// (POST /api/rental/open). It stays for anyone verifying what Arweave holds.
 //
 // Why the backend serves this instead of the browser reading Arweave itself:
 // raw nodes speak plain HTTP, which an HTTPS page cannot fetch (mixed content),
@@ -148,11 +150,7 @@ async function getUploadData(req, res, next) {
 
     const state = row.arweaveUploaderState || {};
     const preferNodes = (state.verified && state.verified.nodes) || [];
-    if (!inflightReads.has(arweaveHash)) {
-      const p = fetchEncrypted(arweaveHash, { preferNodes }).finally(() => inflightReads.delete(arweaveHash));
-      inflightReads.set(arweaveHash, p);
-    }
-    const data = await inflightReads.get(arweaveHash);
+    const data = await defaultCiphertextCache().get(arweaveHash, { preferNodes });
 
     res.set({
       'Content-Type': 'application/octet-stream',
