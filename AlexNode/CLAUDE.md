@@ -288,7 +288,10 @@ jest                     — Testing framework (or mocha to match smart contract
 # Install dependencies
 npm install
 
-# Start development server
+# Start development server (nodemon; nodemon.json lists what it watches, .env included)
+# Not `node --watch`: on Windows it restarts whenever a loaded file is merely READ
+# after an hour (NTFS last-access update), e.g. iconv-lite on the first JSON POST,
+# which dropped the first "open book" of a session (2026-12-15).
 npm run dev
 
 # Start production server
