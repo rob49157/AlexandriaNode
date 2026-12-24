@@ -15,6 +15,7 @@ const librarianRoutes = require('./routes/librarian.routes');
 const storageRoutes = require('./routes/storage.routes');
 const eventListener = require('./services/eventListener.service');
 const storageWorker = require('./services/storage.service');
+const { getServerSessionKey } = require('./services/serverSessionKey.service');
 const { notFound, errorHandler } = require('./middleware/error.middleware');
 
 const app = express();
@@ -22,8 +23,11 @@ const port = process.env.PORT || 3001;
 
 // Security headers
 app.use(helmet());
-// Allow the Vite frontend (localhost:5173) to call this API from the browser
-app.use(cors());
+// Allow the Vite frontend (localhost:5173) to call this API from the browser.
+// X-Granted-Via comes with an opened book (POST /api/rental/open): the Reader
+// shows which door let the reader in. Browsers hide non-standard headers unless
+// they are listed here.
+app.use(cors({ exposedHeaders: ['X-Granted-Via'] }));
 app.use(express.json());
 
 app.get('/', (req, res) => {
@@ -61,6 +65,19 @@ async function start() {
   const server = app.listen(port, () => {
     console.log(`Server is successfully running on http://localhost:${port}`);
   });
+
+  // The decryption Lit Action wraps book keys only to a key it pins. Say which
+  // key this server has, so a mismatch is found here and not by a reader.
+  try {
+    const sessionKey = getServerSessionKey();
+    if (sessionKey) {
+      console.log(`[open] server session key ${sessionKey.publicKeyHash} (must be in the Action's SERVER_SESSION_KEY_HASHES)`);
+    } else {
+      console.warn('[open] no server session key: opening books is off. Run: node scripts/server-session-key.js --new');
+    }
+  } catch (err) {
+    console.error(`[open] the server session key could not be read: ${err.message}`);
+  }
 
   // On-chain event listener. Started after the server is up and never awaited:
   // a cold backfill walks millions of blocks, and the API must serve traffic

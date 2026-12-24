@@ -1,0 +1,4 @@
+{
+  "watch": ["index.js", "abis", "config", "controller", "middleware", "routes", "services", ".env"],
+  "ext": "js,json"
+}

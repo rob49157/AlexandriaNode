@@ -12,7 +12,8 @@ Anyone writing or reviewing the decryption Lit Action needs to read this. The vu
 | Half | State |
 |---|---|
 | **Encrypt** — seal the hash into the key envelope | ✅ Done (`controller/litProtocol.js`). Since 2026-10-13 the hash is a direct Arweave L1 transaction id (see "Where the hash comes from"). |
-| **Decrypt** — gate on the sealed hash | ✅ Built in the frontend: `AlexandriaFrontEnd/Alexandria-Front-end/src/services/litAction.js`. **Rebuilt 2026-10-17** to the reviewed design: signed identity, session-bound release, two RPC providers, and (same day) an uploader door that needs the uploader's own stake. **Changed 2026-11-15:** a review door for challenged books, open for 14 days from the challenge (see "Review door for challenged books" below). New CID `QmWDjCWdssuZkzTWz1rTTNzW8PmV6EdXoZFS8MVpwRnHRE`, registered in group 2 "Alexandria decrypt" on 2026-11-15; the relay pins it once `LIT_DECRYPT_ACTION_CID` is switched from the previous `QmbyEYPoVPekP7CwYUo28gGJocbDi1YwHLep55beuUqjwi`. Tested by `npm run test:lit-action`: 67 tests, including the negative test, #7. The backend relay is tested by `npm run test:unlock` (47 tests). Both suites were mutation-checked: planted bugs fail them. Every code-level checklist item is ticked; the live-account items are still open. |
+| **Decrypt** — gate on the sealed hash | ✅ Built in the frontend: `AlexandriaFrontEnd/Alexandria-Front-end/src/services/litAction.js`. **Rebuilt 2026-10-17** to the reviewed design: signed identity, session-bound release, two RPC providers, and (same day) an uploader door that needs the uploader's own stake. **Changed 2026-11-15:** a review door for challenged books, open for 14 days from the challenge (see "Review door for challenged books" below). New CID `QmWDjCWdssuZkzTWz1rTTNzW8PmV6EdXoZFS8MVpwRnHRE`, registered in group 2 "Alexandria decrypt" on 2026-11-15; the relay pins it once `LIT_DECRYPT_ACTION_CID` is switched from the previous `QmbyEYPoVPekP7CwYUo28gGJocbDi1YwHLep55beuUqjwi`. Tested by `npm run test:lit-action`: 67 tests, including the negative test, #7. The backend relay is tested by `npm run test:unlock` (64 tests since R10). Both suites were mutation-checked: planted bugs fail them. Every code-level checklist item is ticked; the live-account items are still open. |
+| **Decrypt — who decrypts** | ✅ **The server, since 2026-11-29 (R10).** The reader signs over the server's session key, and the Action, which **pins that key's hash**, releases `k` only to it. The backend decrypts and watermarks the book and sends the PDF (`POST /api/rental/open/:arweaveHash`). No browser receives `k`. The old route that returned `k` wrapped to a browser key is gone. ⏳ **The pinned Action, CID `QmYZXYGmb9zmG8BRGfrqv4JwfY5j6EzFek35N1Z1kpbWdr`, is not registered yet:** follow V1-CUTOVER-PLAN.md (frontend). Until then, opening books stops. The price: the server sees each book's key while opening it. V2 moves this into an attested enclave (PAGE-RENDERING-PLAN.md). |
 | **Decrypt — live** | ❌ **Not working, and not safe to switch on as is.** Audited 2026-10-13: the Action is not registered, the frontend has no Lit settings, the reader's address is unauthenticated, and group 1 permits *any* action. See **[Build plan — rental decryption](#build-plan--rental-decryption)**. Re-checked live 2026-10-17: both holes reproduced, and the plan was amended (EIP-4361 message, session-bound release, backend relay, two RPC providers). See **[Review — 2026-10-17](#review--2026-10-17)**. |
 
 The decrypt half is where this can still go wrong. Every edit to the Action changes its IPFS CID and must re-pass the checklist and the negative test before `npm run lit:register`.
@@ -28,7 +29,7 @@ Alexandria uses **two-layer envelope encryption** (see `CLAUDE.md`):
 1. **Layer 1 (local, backend):** a random AES-256 key encrypts the PDF. The ciphertext goes to Arweave.
 2. **Layer 2 (Lit TEE):** that 32-byte key is sealed by a PKP inside a Trusted Execution Environment.
 
-Access control is **not** applied at encryption time. It is enforced at *decryption* time by a Lit Action — immutable JavaScript, pinned to IPFS, running inside the TEE. The backend is deliberately never in the decryption path.
+Access control is **not** applied at encryption time. It is enforced at *decryption* time by a Lit Action — immutable JavaScript, pinned to IPFS, running inside the TEE. The backend was at first deliberately kept out of the decryption path. **Since 2026-11-29 it is in it on purpose:** the Action releases the key to the backend, which decrypts and watermarks the book, so that no reader's browser ever holds the key (R10).
 
 So the entire security model rests on one function:
 
@@ -225,7 +226,8 @@ The negative test is the one that matters. Everything else can pass while the sy
 - [x] The Action takes **no `userAddress` parameter**. The reader's address is recovered from the wallet signature inside the TEE (`ethers.utils.verifyMessage`) and must equal the message's address line. A contract wallet's signature is denied until R1 is built. *Tests 24 (named Alice, signed by Eve), 26 (garbage signature), 27 (a `userAddress` param is ignored).*
 - [x] A message whose `domain` is not on the Action's allowlist is **denied**, even with a valid signature (R2). *Test 32. The allowlist is `['localhost:5173']`.*
 - [x] The Action never returns a plain `k`. It returns `k` only wrapped to the session public key whose hash is in the signed message, and a mismatched session key is denied (R3). *Tests 29 and 50 (no response across the whole run carried `key` or `k`), and test 52 (a wrapped key does not open with another session key).*
-- [x] The backend relay never receives or logs a plain `k`, and forwards only `{ wrappedKey, grantedVia }` (R4). *Relay tests 21 (a plain key is refused, not relayed, not logged), 3 (the sealed key comes from Postgres only), 31 (nothing logged echoes a request).*
+- [x] ~~The backend relay never receives or logs a plain `k`, and forwards only `{ wrappedKey, grantedVia }` (R4).~~ **Superseded by R10 (2026-11-29):** the backend now unwraps `k` for each open, on purpose. What holds instead: **no browser ever receives `k`**. A message naming any key but the server's is refused before Lit is called (open tests 9, 10), and the route that wrapped to a browser key is gone (48). An Action answer carrying a plain `k` is refused (21). Nothing logged contains a signature, an address or a book key (31, 31b). Each signed message opens the book once (50–52). Nothing is ever sent unwatermarked (59).
+- [x] The Action wraps `k` only to a session key whose sha256 is pinned in its source (`SERVER_SESSION_KEY_HASHES`, the server's), and refuses any other before unsealing (R10). *Tests 68–71.* ⏳ Live only once the pinned CID is registered and the older ones are removed (V1-CUTOVER-PLAN.md).
 - [x] Every chain read the gate depends on needs two independent RPC providers to agree, and disagreement or an error denies (R5). *Tests 44–48. The clock is the newer of the two, and the clocks must agree to within 60 s (tests 43–45).*
 - [x] The signed message is bound to this book's sealed key and expires. A stale, future-dated or other-book signature is denied. *Tests 31, 38, 40, 41.*
 - [x] `pkpId` is a constant inside the Action, not trusted from `js_params`. *Test 28: every `Decrypt` used the constant, even when a `pkpId` param was passed.*
@@ -513,7 +515,7 @@ Two consequences:
 - **Pin the port.** Set `server: { port: 5173, strictPort: true }` in `vite.config.js`. Otherwise Vite quietly moves to 5174 when 5173 is busy, and every unlock fails with `auth_domain`.
 - **Choosing a host changes the CID.** It needs one more registration, so add the domain to the allowlist at the same time.
 
-**R3. Time-bound rentals: what can and cannot be enforced** (✅ session-bound release adopted; U8 answered yes)
+**R3. Time-bound rentals: what can and cannot be enforced** (✅ session-bound release adopted; U8 answered yes. ⚠️ **Superseded in part by R10, 2026-11-29:** the session key is now the server's, the browser keeps no key, and `keyStore.js` is gone. The limits below still describe what a reader can keep.)
 
 What is enforced: every *release* of `k` needs a rental that is active **at that moment**, checked in the TEE against the chain. After the rental expires, the app cannot get the key again.
 
@@ -546,7 +548,7 @@ Effects:
 - **What it changes:** the key now outlives the read, but not the access. That is no weaker than before. The renter already holds the decrypted PDF while reading. A stored key cannot be read out, unlike the base64 key the first design returned. And the time limit was always the app's own rule (see above).
 - **Costs one more unlock:** cleared site data, a private window (IndexedDB is wiped when it closes), another browser or device, or the browser evicting storage under disk pressure.
 
-**R4. Credits: a public reader key can drain the account** (✅ option (b) adopted: the backend relay, together with R3)
+**R4. Credits: a public reader key can drain the account** (✅ option (b) adopted: the backend relay, together with R3. ⚠️ **Changed by R10, 2026-11-29:** the route is now `POST /api/rental/open/:arweaveHash`, the backend does see `k`, and the limits are 6 per wallet per 10 minutes, 120 an hour, 600 a day.)
 
 Measured: about 1 cent per call, with $4.65 left, which is roughly 465 calls. Once the reader key is in the bundle (step C), anyone can extract it and spend the whole balance in a loop, and denials cost the same as releases. When the balance runs out, **uploads stop too**, because backend sealing uses the same account. Lit documents no rate limit, no per-key budget, and no meaning for a key's `balance` field [S5][S7].
 
@@ -624,6 +626,44 @@ Lit documents `getPrivateKey`: "Get the private key for a PKP wallet". It is che
 - **Do NOT test this before step D.** While `Any` exists, a test call would succeed and put the real PKP secret in a response.
 - **After step D:** E5 must also try `getPrivateKey` with both keys, and expect refusal.
 - **If anyone untrusted ever held the upload key while `Any` was present,** treat the PKP as compromised. The remedy is a new PKP, with every envelope re-sealed inside the TEE by a one-off Action that holds both PKPs, so no `k` is ever exposed. The upload key has been in the backend `.env` only, as far as this review knows.
+
+**R10. The server opens the book; no browser receives `k`** (✅ built 2026-11-29 for V1. V2 moves the same work into an attested enclave.)
+
+**Why.** PAGE-RENDERING-PLAN.md check C3: a renter's own client named a session key whose private half it *could* read, and the Action released `k` to it. The Action only ever sees the public half, so it cannot tell. One extracted `k` opens the public, permanent Arweave file for anyone, forever, with no watermark, so the leak is untraceable. The owner chose (2026-11-29) to have the backend decrypt for V1, which is the plan's §6.2 option D, and the enclave for V2.
+
+**How it works:**
+
+| Step | What happens | Where |
+|---|---|---|
+| 1 | decrypt-params also returns `sessionKeyHash`: the hash of the server's own RSA-3072 key. The key lives in a gitignored file (`SERVER_SESSION_KEY_FILE`, default `.server-session-key.pem`), made once with `node scripts/server-session-key.js --new`. Without the file, opening books answers 503. | `services/serverSessionKey.service.js`, `scripts/server-session-key.js` |
+| 2 | The reader signs the same EIP-4361 message as before, naming that key. **The Action pins it:** `SERVER_SESSION_KEY_HASHES` holds its hash, and any other key is refused inside the TEE (`session_key_not_allowed`) before anything is unsealed. New CID `QmYZXYGmb9zmG8BRGfrqv4JwfY5j6EzFek35N1Z1kpbWdr`. | `src/services/litAction.js`, `src/services/lit.js` (frontend) |
+| 3 | `POST /api/rental/open/:arweaveHash` with `{ code, authMessage, authSignature }`. It runs the relay's checks, plus three: the message must name the server's *current* key (`auth_session_key`), each message opens once (`409 nonce_used`), and a limited number of opens run at once (`503 server_busy`). | `controller/unlock.controller.js`, `services/unlockReplay.service.js`, `services/unlockRateLimit.service.js` |
+| 4 | The server unwraps `k` (RSA-OAEP, SHA-256), reads the ciphertext (cached on disk, safe because it is public), decrypts it with AES-GCM, and zeroes `k`. It watermarks every page with the signing wallet; the code moved here from the frontend. The answer is `application/pdf` with `Cache-Control: no-store` and `X-Granted-Via`. | `controller/litProtocol.js` `aesDecrypt`, `services/ciphertextCache.service.js`, `services/watermark.service.js` |
+| 5 | `POST /api/rental/unlock` is removed. The frontend no longer has `keyStore.js`, `decryption.js` or `watermark.js`, and the Reader deletes the old `alexandria-keys` IndexedDB database. | `routes/rental.routes.js` |
+
+**What it fixes:** C2 (`k` in the browser profile on disk) and C3 (`k` to a reader's own client). The public Arweave file stays useless to every reader.
+
+**What it costs, and what is still open:**
+- ⚠️ **The server sees each book's key while it opens it.** Whoever controls the server can read any book: they can rent it and open it through the server themselves. This reverses R4's promise that "the relay never sees a usable key". It is the accepted V1 trade-off.
+- **The reader still receives the whole PDF**, and the watermark is text that can be stripped. Page rendering (the plan's §5.1–5.5) fixes that.
+- **Pinned key (option b, ✅ built 2026-11-29, ⏳ not registered yet).** The Action wraps only to a key whose hash is in `SERVER_SESSION_KEY_HASHES`, so a leaked `LIT_READER_API_KEY` plus a renter's own signature is no longer enough: the attacker would also need the server's private key file. This only holds once the **older CIDs are out of the decrypt group**: `QmWDjC…`, `QmbyEY…` and `QmQovTCV…` wrap to any key. `npm run lit:lockdown -- --keep <CID> --apply` (frontend) removes them, along with `Any` and the 0x000… wallet (step D). See V1-CUTOVER-PLAN.md for the order.
+- **The key file is now a secret,** like the Arweave wallet file. The repository sits in OneDrive, so the file is synced there, as `.env` is. A new key means a new hash in the Action, so a new CID. The steps are at the top of `scripts/server-session-key.js`.
+- **Restarts:** the key survives a restart but the replay list does not. So the list refuses every message issued before it started (`401 auth_stale`); a reader whose request straddled a restart signs again.
+- **Replays:** a copy of a used request is refused. A request someone obtains *before* the reader sends it (by phishing, for example) still works once.
+- **Re-opening costs a signature and a Lit call (~1 cent) every time.** No key is kept anywhere between opens. The default limits went up to match: 6 per wallet per 10 minutes, 120 an hour, 600 a day (about $6 a day at most). A `.env` that sets `UNLOCK_RATE_*` overrides them.
+- **One process only.** The replay list, the limits and the open slots live in memory. A second instance needs the same key file plus a shared store for those (Postgres), or a copied request could be used once on each instance.
+- **F3, R9 and step D are unchanged.**
+- **Books opened in a browser before 2026-11-29 count as exposed** (plan §10). They are testnet books only.
+- **Expiry is enforced in the Reader.** It closes a rental at its expiry and a review copy at its deadline (decrypt-params `reviewEndsAt`), counting down from the server's clock (`serverTime`) with `performance.now()`, so setting the computer's clock back does not help. A modified client can skip this.
+
+**Tests:**
+- `npm run test:unlock`: 66. Mutation-checked: each of these planted bugs fails it: removing the replay check, accepting a browser key, skipping the watermark, not retrying a bad cache file, dropping `no-store`, and taking the open slot after the Lit call. 49–49c cover a restart, a missing key file, and an Action that does not pin this key.
+- Frontend `npm run test:lit-action`: 71. Tests 68–71 cover the pin: the shipped source refuses an active renter's own key before unsealing, and differs from the tested source in the pinned list only. Removing the pin check fails 69 and 70.
+- Frontend `npm run test:lit-lockdown`: 9, against a fake account. Mutation-checked.
+- The real key file's hash equals the pinned constant, and a key wrapped by the Action's WebCrypto call unwraps on the server (checked 2026-11-29).
+- `npm run test:watermark`: 8.
+- `tests/chainReads.test.js`: 119, including the new decrypt-params fields.
+- An end-to-end run over HTTP of the frontend's real `lit.js`/`api.js` against the real routes, with Lit, the chain and Postgres stubbed. It confirmed that CORS exposes `X-Granted-Via`, and fails without that.
 
 ### Plan changes
 

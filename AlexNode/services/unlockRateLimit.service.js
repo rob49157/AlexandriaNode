@@ -1,8 +1,11 @@
-// Rate limits and the credit reserve for POST /api/rental/unlock/:arweaveHash.
+// Rate limits, the credit reserve and the open slots for
+// POST /api/rental/open/:arweaveHash.
 //
-// Every forwarded unlock is a metered Lit call (~1 cent, measured 2026-10-17), and
-// uploads seal keys from the same account balance. So a reader who could unlock in
-// a loop could stop uploads as well as reads (KEY-BINDING.md, R4).
+// Every open is a metered Lit call (~1 cent, measured 2026-10-17), and uploads
+// seal keys from the same account balance. So a reader who could open in a loop
+// could stop uploads as well as reads (KEY-BINDING.md, R4). Re-opening a book
+// costs a call too: the server keeps no book key between opens, and the browser
+// no longer keeps one at all (R10). The defaults were raised for that.
 //
 //   per wallet  keyed on the address RECOVERED from the signature, so one wallet
 //               cannot spread its requests across addresses it merely names. Kept
@@ -13,6 +16,8 @@
 //               them. The daily one bounds what reads can spend while nobody watches.
 //   credit      a reserve the account balance must stay above, so reads can never
 //               spend the credit that uploads need to seal keys.
+//   open slots  how many books are decrypted and watermarked at once. Memory, not
+//               credit: a 115 MiB book takes ~170 MiB extra while it is opened.
 //
 // In memory, per process. Enough for the single-server PoC; a restart resets the
 // counts, and a second instance would need a shared store.
@@ -29,10 +34,10 @@ const DAY_MS = 24 * HOUR_MS;
  * @param {() => number} [o.now]          ms clock (tests)
  */
 function createUnlockLimiter({
-  perWallet = 3,
+  perWallet = 6,
   perWalletWindowMs = 10 * 60_000,
-  globalPerHour = 60,
-  globalPerDay = 300,
+  globalPerHour = 120,
+  globalPerDay = 600,
   now = () => Date.now(),
 } = {}) {
   const wallets = new Map();
@@ -141,10 +146,10 @@ function envInt(name, fallback, { allowZero = false } = {}) {
 
 function limiterFromEnv() {
   return createUnlockLimiter({
-    perWallet: envInt('UNLOCK_RATE_PER_WALLET', 3),
+    perWallet: envInt('UNLOCK_RATE_PER_WALLET', 6),
     perWalletWindowMs: envInt('UNLOCK_RATE_WINDOW_MINUTES', 10) * 60_000,
-    globalPerHour: envInt('UNLOCK_RATE_GLOBAL_PER_HOUR', 60),
-    globalPerDay: envInt('UNLOCK_RATE_GLOBAL_PER_DAY', 300),
+    globalPerHour: envInt('UNLOCK_RATE_GLOBAL_PER_HOUR', 120),
+    globalPerDay: envInt('UNLOCK_RATE_GLOBAL_PER_DAY', 600),
   });
 }
 
@@ -156,4 +161,59 @@ function creditGuardFromEnv(readCreditCents) {
   });
 }
 
-module.exports = { createUnlockLimiter, createCreditGuard, limiterFromEnv, creditGuardFromEnv };
+/**
+ * At most `max` books opened at once; up to `maxQueue` more wait their turn.
+ * Beyond that the server is busy, and says so before spending a Lit credit.
+ *
+ * @param {{ max?: number, maxQueue?: number }} [o]
+ */
+function createOpenSlots({ max = 2, maxQueue = 8 } = {}) {
+  let active = 0;
+  const waiting = [];
+
+  const handOn = () => {
+    const next = waiting.shift();
+    if (next) next(); // the slot passes straight to the next in line
+    else active--;
+  };
+  const releaser = () => {
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      handOn();
+    };
+  };
+
+  return {
+    /** @returns {Promise<(() => void) | null>} a release function (safe to call twice), or null when busy */
+    async acquire() {
+      if (active < max) {
+        active++;
+        return releaser();
+      }
+      if (waiting.length >= maxQueue) return null;
+      await new Promise((resolve) => waiting.push(resolve));
+      return releaser();
+    },
+    stats() {
+      return { active, waiting: waiting.length };
+    },
+  };
+}
+
+function openSlotsFromEnv() {
+  return createOpenSlots({
+    max: envInt('OPEN_MAX_CONCURRENT', 2),
+    maxQueue: envInt('OPEN_MAX_QUEUE', 8, { allowZero: true }),
+  });
+}
+
+module.exports = {
+  createUnlockLimiter,
+  createCreditGuard,
+  createOpenSlots,
+  limiterFromEnv,
+  creditGuardFromEnv,
+  openSlotsFromEnv,
+};
